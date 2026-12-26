@@ -3,6 +3,7 @@ package io.github.theword.mcqq.core;
 import io.github.theword.mcqq.core.command.CommandTree;
 import io.github.theword.mcqq.core.command.RootCommand;
 import io.github.theword.mcqq.core.command.sub.BindCommand;
+import io.github.theword.mcqq.core.command.sub.MembersCommand;
 import io.github.theword.mcqq.core.command.sub.HelpCommand;
 import io.github.theword.mcqq.core.command.sub.ReloadCommand;
 import io.github.theword.mcqq.core.command.sub.RunCommand;
@@ -40,6 +41,7 @@ public final class Bridge {
      * 已排队的命令不该因为有人敲了一次 reload 就凭空消失。
      */
     private final ConsoleRunner console = new ConsoleRunner();
+    private final MentionDirectory mentions = new MentionDirectory();
     private volatile BridgeRuntime runtime;
     private volatile boolean started;
 
@@ -61,6 +63,7 @@ public final class Bridge {
         root.addChild(new ReloadCommand(this));
         root.addChild(new BindCommand(this));
         root.addChild(new RunCommand(this));
+        root.addChild(new MembersCommand(this));
         root.addChild(new TemplatesCommand(this));
         root.addChild(new TestCommand(this));
         root.addChild(new HelpCommand(tree));
@@ -187,11 +190,118 @@ public final class Bridge {
         return active == null ? java.util.Optional.empty() : java.util.Optional.of(active.config());
     }
 
+    /** Keep learned aliases available across a bot reload. */
+    MentionDirectory mentionDirectory() {
+        return this.mentions;
+    }
+
+    public List<String> memberLines() {
+        BridgeRuntime active = this.runtime;
+        if (active == null) {
+            return List.of("桥接未运行，看不到已记住的 QQ 成员");
+        }
+        List<String> lines = new ArrayList<>();
+        lines.add("在 MC 聊天里 @名字 / @QQ号 / @openid 可以 @ 到这些 QQ 成员（游戏内点击 OpenID 可直接复制）：");
+        boolean any = false;
+        List<String> ambiguousLines = new ArrayList<>();
+
+        for (BridgeConfig.Bot bot : active.config().bots()) {
+            for (BridgeConfig.Target target : bot.targets()) {
+                String scope = MentionDirectory.scope(bot.appId(), target);
+                List<MentionDirectory.MemberInfo> members = this.mentions.listMembers(scope);
+                if (!members.isEmpty()) {
+                    any = true;
+                    lines.add("  [" + target.label() + "]");
+                    for (MentionDirectory.MemberInfo member : members) {
+                        lines.add(formatMemberLine(member));
+                    }
+                }
+                Map<String, List<String>> amb = this.mentions.ambiguousDetails(scope);
+                for (Map.Entry<String, List<String>> entry : amb.entrySet()) {
+                    ambiguousLines.add("  [" + target.label() + "] " + entry.getKey() + "（共 " + entry.getValue().size() + " 个同名成员）：");
+                    for (String openid : entry.getValue()) {
+                        ambiguousLines.add("    openid: " + openid);
+                    }
+                }
+            }
+        }
+
+        if (!any && ambiguousLines.isEmpty()) {
+            lines.add("还没有记住任何人。让 TA 在已绑定的 QQ 群里发一条消息，或在目标下的 mentions: 里写“名字: member_openid”或“名字: { openid, qq }”");
+        }
+        if (!ambiguousLines.isEmpty()) {
+            lines.add("这些名字有多个同名成员，暂不能按名字 @（可直接 @openid，或在 mentions: 里显式指定）：");
+            lines.addAll(ambiguousLines);
+        }
+        return lines;
+    }
+
+    private static String formatMemberLine(MentionDirectory.MemberInfo member) {
+        StringBuilder sb = new StringBuilder("    ");
+        sb.append(member.displayName());
+        if (!member.aliases().isEmpty()) {
+            sb.append(" (").append(String.join("/", member.aliases())).append(")");
+        }
+        if (!member.openid().isEmpty()) {
+            sb.append(" | openid: ").append(member.openid());
+        }
+        if (!member.qq().isEmpty()) {
+            sb.append(" | qq: ").append(member.qq());
+        }
+        sb.append(member.configured() ? " [配置]" : " [自动记住]");
+        return sb.toString();
+    }
+
+    public void forwardImage(String playerName, String caption, String fileName, byte[] imageBytes, String publicUrl) {
+        BridgeRuntime active = this.runtime;
+        if (active == null) {
+            return;
+        }
+        try {
+            active.forwardImage(playerName, caption, fileName, imageBytes, publicUrl);
+        } catch (RuntimeException e) {
+            Log.error("转发图片到 QQ 失败", e);
+        }
+    }
+
+    public void forwardShowcase(String playerName, String summary) {
+        this.forwardShowcase(playerName, summary, "");
+    }
+
+    public void forwardShowcase(String playerName, String summary, String enchantSuffix) {
+        BridgeRuntime active = this.runtime;
+        if (active == null) {
+            return;
+        }
+        try {
+            active.forwardShowcase(playerName, summary, enchantSuffix);
+        } catch (RuntimeException e) {
+            Log.error("转发 Showcaser 展示到 QQ 失败", e);
+        }
+    }
+
+    public boolean supplyShowcaseImage(String playerName, String displayName, String localizedSummary, byte[] imageBytes) {
+        BridgeRuntime active = this.runtime;
+        if (active == null) {
+            return false;
+        }
+        try {
+            return active.supplyShowcaseImage(playerName, displayName, localizedSummary, imageBytes);
+        } catch (RuntimeException e) {
+            Log.error("合并 Showcaser 物品图标到 QQ 失败", e);
+            return false;
+        }
+    }
+
+    public boolean isRunning() {
+        return this.started && this.runtime != null;
+    }
+
     /** The config the platform says to read, or null when it could not be read at all. */
     private BridgeRuntime replacement() {
         try {
             return BridgeRuntime.start(BridgeConfig.load(
-                    BridgeConfig.configPath(platform.configDir())), platform, unboundGroups, console);
+                    BridgeConfig.configPath(platform.configDir())), platform, unboundGroups, console, mentions);
         } catch (Exception e) {
             Log.error("QQ 桥接读取配置失败；服务器照常运行", e);
             return null;

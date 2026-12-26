@@ -7,113 +7,257 @@ import io.github.skiesworld.qqbot.event.EventBus;
 import io.github.skiesworld.qqbot.http.HttpTransport;
 import io.github.skiesworld.qqbot.websocket.Intent;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/**
- * The running bridge: config in, bots and listeners out.
- *
- * <p>Bots are started on a background thread rather than the server's startup thread, because
- * {@link QQBotClient#start()} asks the platform who the bot is before it goes online — a wrong secret or an
- * unreachable network must delay the bridge, never the server. What it reported stays readable through
- * {@link #statusLines()} and {@code /qq status}.
- *
- * <p>The only thing it needs from the game is a way to put a line in chat, and that arrives as
- * {@link MinecraftPlatform} rather than as a server object.
- */
 public final class BridgeRuntime implements AutoCloseable {
-
     private final MinecraftPlatform platform;
     private final BridgeConfig config;
     private final UnboundGroups unbound;
-    /** 命令的 RCON 线程。不归本对象所有、也不随本对象关闭 —— 它跟着 {@link Bridge} 走。 */
+    private final MentionDirectory mentions;
     private final ConsoleRunner console;
     private final ExecutorService dispatcher;
+    private final ShowcaseCoordinator showcaseCoordinator;
+    private final Map<String, ExecutorService> outboundQueues = new ConcurrentHashMap<>();
     private final Bots bots = new Bots();
-    /** Written from the startup thread and the bot connector, read by {@code /qq status} on a player's thread. */
     private final List<String> problems = new CopyOnWriteArrayList<>();
     private final List<QQBotClient> registered = new ArrayList<>();
-
     private volatile boolean connecting = true;
 
-    private BridgeRuntime(MinecraftPlatform platform, BridgeConfig config, UnboundGroups unbound,
-            ConsoleRunner console) {
+    private BridgeRuntime(
+        MinecraftPlatform platform,
+        BridgeConfig config,
+        UnboundGroups unbound,
+        ConsoleRunner console,
+        MentionDirectory mentions
+    ) {
         this.platform = platform;
         this.config = config;
         this.unbound = unbound;
         this.console = console;
-        // One task per dispatch, off the game's thread; the bus keeps each conversation's order itself.
-        //
-        // A cached pool rather than virtual threads, even though virtual threads fit this shape better:
-        // `core` is compiled to Java 17 so the same jar also runs on 1.20.1, and
-        // `newVirtualThreadPerTaskExecutor` is a Java 21 API. The pool keeps the two properties this code
-        // depends on — a task never waits for a free thread, and a task is never rejected — and the load is one
-        // short task per forwarded event, so the thread count stays small in practice.
+        this.mentions = mentions;
         this.dispatcher = Executors.newCachedThreadPool(runnable -> {
-            Thread thread = new Thread(runnable, Constants.MOD_ID + "-dispatch");
+            Thread thread = new Thread(runnable, "mcqq-dispatch");
             thread.setDaemon(true);
             return thread;
         });
+        this.showcaseCoordinator = new ShowcaseCoordinator(
+            ShowcaseCoordinator.DEFAULT_WAIT_MILLIS,
+            this::deliverShowcase
+        );
         this.problems.addAll(config.problems());
+        this.seedMentions();
     }
 
-    /** Starts the bots for an already-parsed config. Nothing here throws into server startup. */
-    public static BridgeRuntime start(BridgeConfig config, MinecraftPlatform platform, UnboundGroups unbound,
-            ConsoleRunner console) {
+    public static BridgeRuntime start(BridgeConfig config, MinecraftPlatform platform, UnboundGroups unbound, ConsoleRunner console) {
+        return start(config, platform, unbound, console, new MentionDirectory());
+    }
+
+    public static BridgeRuntime start(
+        BridgeConfig config,
+        MinecraftPlatform platform,
+        UnboundGroups unbound,
+        ConsoleRunner console,
+        MentionDirectory mentions
+    ) {
         Log.debugEnabled(config.debug());
-        BridgeRuntime runtime = new BridgeRuntime(platform, config, unbound, console);
+        BridgeRuntime runtime = new BridgeRuntime(platform, config, unbound, console, mentions);
         runtime.start();
         return runtime;
     }
 
-    /**
-     * Queues one Minecraft event for every group that asked for it, on the bridge's threads: a server tick must
-     * not wait on a QQ round trip.
-     *
-     * <p>The line is rendered per group, because a group may override the template; an empty result means the
-     * group asked for this event and then asked for it to be silent. Colour codes are dropped on the way out,
-     * since QQ renders plain text.
-     */
-    public void forward(BridgeConfig.McEvent event, Map<String, String> values) {
-        for (Delivery delivery : plan(event, values)) {
-            QQBotClient bot = bots.get(delivery.bot().appId()).orElse(null);
-            if (bot == null) {
-                // Every branch that drops an event says so: "why did my message not arrive" has no other
-                // answer, and it is the question an operator actually asks.
-                Log.debug("不转发 " + event + " → " + delivery.target().label()
-                        + "：bot " + delivery.bot().id() + " 未注册（凭证缺失或启动失败）");
-                continue;
+    private void seedMentions() {
+        this.mentions.clearConfigured();
+        for (BridgeConfig.Bot bot : this.config.bots()) {
+            for (BridgeConfig.Target target : bot.targets()) {
+                String scope = MentionDirectory.scope(bot.appId(), target);
+                for (BridgeConfig.MentionEntry entry : target.mentionEntries()) {
+                    this.mentions.configure(scope, entry);
+                }
             }
-            Log.debug("转发 " + event + " → " + delivery.target().label() + "：" + delivery.line());
-            dispatcher.execute(() -> QqSender.send(bot, delivery.target(), delivery.line()));
         }
     }
 
-    /** One target and the exact line it would get. */
-    record Delivery(BridgeConfig.Bot bot, BridgeConfig.Target target, String line) {
+    public void forward(BridgeConfig.McEvent event, Map<String, String> values) {
+        for (Outgoing outgoing : this.outgoing(event, values)) {
+            QQBotClient bot = this.bots.get(outgoing.bot().appId()).orElse(null);
+            if (bot == null) {
+                Log.debug("不转发 " + event + " → " + outgoing.target().label() + "：bot " + outgoing.bot().id() + " 未注册（凭证缺失或启动失败）");
+                continue;
+            }
+            Log.debug("转发 " + event + " → " + outgoing.target().label() + "：" + outgoing.line());
+            this.outboundQueue(outgoing.bot(), outgoing.target()).execute(() -> {
+                if (!outgoing.images().isEmpty() && !outgoing.markdown()) {
+                    QqSender.sendImage(bot, outgoing.target(), outgoing.images().get(0), outgoing.line());
+                    for (int i = 1; i < outgoing.images().size(); i++) {
+                        QqSender.sendImage(bot, outgoing.target(), outgoing.images().get(i));
+                    }
+                } else {
+                    QqSender.send(bot, outgoing.target(), outgoing.line(), outgoing.markdown(), outgoing.plainText(), outgoing.usedRawNumericId());
+                    for (String imageUrl : outgoing.images()) {
+                        QqSender.sendImage(bot, outgoing.target(), imageUrl);
+                    }
+                }
+            });
+        }
     }
 
-    /**
-     * What this event would send, and to whom — a pure function of the config and the event's values.
-     *
-     * <p>It is separated from {@link #forward} so the routing can be tested without a server, a bot or an HTTP
-     * call: which groups subscribed, which template each one ends up with, and that colour codes are dropped
-     * before QQ sees them are all decisions this returns.
-     */
+    public void forwardImage(String playerName, String caption, String fileName, byte[] imageBytes, String publicUrl) {
+        String safePlayer = (playerName == null || playerName.isBlank()) ? "未知玩家" : playerName.trim();
+        String safeFile = (fileName == null || fileName.isBlank()) ? "screenshot.png" : fileName.trim();
+        String safeCaption = (caption == null || caption.isBlank()) ? safeFile : caption.trim();
+        String safeUrl = publicUrl == null ? "" : publicUrl.trim();
+        byte[] bytesCopy = (imageBytes == null || imageBytes.length == 0)
+            ? null
+            : Arrays.copyOf(imageBytes, imageBytes.length);
+
+        Log.info("收到图片转发请求：player=" + safePlayer + ", caption=" + safeCaption
+            + ", file=" + safeFile + ", bytes=" + (bytesCopy == null ? 0 : bytesCopy.length)
+            + (safeUrl.isEmpty() ? "" : ", url=" + safeUrl));
+
+        Map<String, String> values = Templates.values(
+            "player", safePlayer,
+            "text", safeCaption,
+            "file", safeFile,
+            "url", safeUrl
+        );
+        List<Delivery> deliveries = this.plan(BridgeConfig.McEvent.IMAGE, values);
+        if (deliveries.isEmpty()) {
+            Log.debug("图片转发没有命中的 QQ 目标（可能尚未配置 bot/群，或 mc-image 模板为空）");
+            return;
+        }
+        for (Delivery delivery : deliveries) {
+            QQBotClient bot = this.bots.get(delivery.bot().appId()).orElse(null);
+            if (bot == null) {
+                Log.debug("不转发图片 → " + delivery.target().label() + "：bot " + delivery.bot().id() + " 未注册（凭证缺失或启动失败）");
+                continue;
+            }
+            McMentions.Result mentioned = McMentions.rewrite(
+                delivery.line(),
+                this.mentions,
+                MentionDirectory.scope(delivery.bot().appId(), delivery.target())
+            );
+            boolean markdown = mentioned.mentioned() && delivery.target().kind() == BridgeConfig.Kind.GROUP;
+            Log.debug("转发图片 → " + delivery.target().label() + "：" + mentioned.plainText() + " (" + safeFile + ")");
+            this.outboundQueue(delivery.bot(), delivery.target()).execute(() -> {
+                if (markdown) {
+                    // Group @mention requires msg_type=2 Markdown, so send text + image sequentially
+                    QqSender.send(bot, delivery.target(), mentioned.text(), true, mentioned.plainText(), mentioned.usedRawNumericId());
+                    QqSender.sendImageBytes(bot, delivery.target(), safeFile, bytesCopy, safeUrl);
+                } else {
+                    // Combine caption text and image into ONE single QQ message (msg_type=7 content + media)
+                    QqSender.sendImageBytes(bot, delivery.target(), safeFile, bytesCopy, safeUrl, mentioned.plainText());
+                }
+            });
+        }
+    }
+
+    public void forwardShowcase(String playerName, String summary) {
+        this.forwardShowcase(playerName, summary, "");
+    }
+
+    public void forwardShowcase(String playerName, String summary, String enchantSuffix) {
+        String safePlayer = (playerName == null || playerName.isBlank()) ? "未知玩家" : playerName.trim();
+        String safeSummary = summary == null ? "" : summary.trim();
+        if (safeSummary.isEmpty()) {
+            return;
+        }
+        Log.info("收到 Showcaser 展示转发请求：player=" + safePlayer + ", summary=" + safeSummary);
+        this.showcaseCoordinator.submit(safePlayer, safeSummary, enchantSuffix);
+    }
+
+    public boolean supplyShowcaseImage(String playerName, String displayName, String localizedSummary, byte[] imageBytes) {
+        boolean matched = this.showcaseCoordinator.supplyImage(playerName, displayName, localizedSummary, imageBytes);
+        if (matched) {
+            Log.info("收到 Showcaser 物品图标并与展示消息合并：player=" + playerName
+                + ", bytes=" + (imageBytes == null ? 0 : imageBytes.length)
+                + (localizedSummary == null || localizedSummary.isBlank() ? "" : ", item=" + localizedSummary));
+        } else {
+            Log.debug("收到 Showcaser 物品图标但无对应待发展示（可能已超时发出）：player=" + playerName);
+        }
+        return matched;
+    }
+
+    private void deliverShowcase(String playerName, String summary, byte[] imageBytes) {
+        Map<String, String> values = Templates.values("player", playerName, "text", summary);
+        List<Delivery> deliveries = this.plan(BridgeConfig.McEvent.SHOWCASE, values);
+        if (deliveries.isEmpty()) {
+            return;
+        }
+        for (Delivery delivery : deliveries) {
+            QQBotClient bot = this.bots.get(delivery.bot().appId()).orElse(null);
+            if (bot == null) {
+                Log.debug("不转发 SHOWCASE → " + delivery.target().label() + "：bot " + delivery.bot().id() + " 未注册（凭证缺失或启动失败）");
+                continue;
+            }
+            Log.debug("转发 SHOWCASE → " + delivery.target().label() + "：" + delivery.line()
+                + (imageBytes != null && imageBytes.length > 0 ? "（附物品图标 " + imageBytes.length + "B）" : ""));
+            this.outboundQueue(delivery.bot(), delivery.target()).execute(() -> {
+                if (imageBytes != null && imageBytes.length > 0) {
+                    QqSender.sendImageBytes(bot, delivery.target(), "showcase.png", imageBytes, "", delivery.line());
+                } else {
+                    QqSender.send(bot, delivery.target(), delivery.line());
+                }
+            });
+        }
+    }
+
+    private ExecutorService outboundQueue(BridgeConfig.Bot bot, BridgeConfig.Target target) {
+        String key = MentionDirectory.scope(bot.appId(), target);
+        return this.outboundQueues.computeIfAbsent(key, ignored -> Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "mcqq-out-" + Integer.toHexString(key.hashCode()));
+            thread.setDaemon(true);
+            return thread;
+        }));
+    }
+
+    List<Outgoing> outgoing(BridgeConfig.McEvent event, Map<String, String> values) {
+        ChatImageCodec.Split split = event == BridgeConfig.McEvent.CHAT ? ChatImageCodec.split(values.get("text")) : null;
+        List<String> images = split == null ? List.of() : split.urls();
+        Map<String, String> textValues = values;
+        if (split != null && split.hasImages()) {
+            textValues = new LinkedHashMap<>(values);
+            textValues.put("text", split.text().isBlank() ? "[图片]" : split.text());
+        }
+        List<Outgoing> outgoing = new ArrayList<>();
+        for (Delivery delivery : this.plan(event, textValues)) {
+            String line = delivery.line();
+            String plainText = line;
+            boolean markdown = false;
+            boolean usedRawNumericId = false;
+            if (event == BridgeConfig.McEvent.CHAT || event == BridgeConfig.McEvent.IMAGE) {
+                McMentions.Result mentioned = McMentions.rewrite(
+                    line,
+                    this.mentions,
+                    MentionDirectory.scope(delivery.bot().appId(), delivery.target())
+                );
+                line = mentioned.text();
+                plainText = mentioned.plainText();
+                markdown = mentioned.mentioned() && delivery.target().kind() == BridgeConfig.Kind.GROUP;
+                usedRawNumericId = mentioned.usedRawNumericId();
+            }
+            outgoing.add(new Outgoing(delivery.bot(), delivery.target(), line, plainText, markdown, usedRawNumericId, images));
+        }
+        return outgoing;
+    }
+
     List<Delivery> plan(BridgeConfig.McEvent event, Map<String, String> values) {
         String key = Templates.mcKey(event);
-        String platformLabel = platform.label();
+        String platformLabel = this.platform.label();
         List<Delivery> deliveries = new ArrayList<>();
-        for (BridgeConfig.Bot botConfig : config.bots()) {
+        for (BridgeConfig.Bot botConfig : this.config.bots()) {
             for (BridgeConfig.Target target : botConfig.targets()) {
                 if (!target.sendsToQq(event)) {
                     Log.debug("不转发 " + event + " → " + target.label() + "：它没订阅这个事件");
                     continue;
                 }
-                String line = plain(config.template(target.conversationId(), key), values, platformLabel);
+                String line = plain(this.config.template(target.conversationId(), key), values, platformLabel);
                 if (line.isEmpty()) {
                     Log.debug("不转发 " + event + " → " + target.label() + "：模板为空（= 静音）");
                     continue;
@@ -129,90 +273,75 @@ public final class BridgeRuntime implements AutoCloseable {
     }
 
     private void start() {
-        for (String problem : config.problems()) {
+        for (String problem : this.config.problems()) {
             Log.warn("config: " + problem);
         }
-        int alreadyLogged = problems.size();
-        for (BridgeConfig.Bot bot : config.bots()) {
-            register(bot);
+        int alreadyLogged = this.problems.size();
+        for (BridgeConfig.Bot bot : this.config.bots()) {
+            this.register(bot);
         }
-        // register() adds to the same list, so what it found — "this bot has no credentials, skipped" — has to
-        // be logged here as well. Leaving it to /qq status alone is the worst failure mode there is: the admin
-        // who just pasted a config, sees nothing happen, and only has the log to go on gets no answer at all.
-        for (String problem : problems.subList(alreadyLogged, problems.size())) {
+        for (String problem : this.problems.subList(alreadyLogged, this.problems.size())) {
             Log.warn("config: " + problem);
         }
-        if (registered.isEmpty()) {
-            connecting = false;
+        if (this.registered.isEmpty()) {
+            this.connecting = false;
             return;
         }
-        Thread starter = new Thread(this::connectAll, Constants.MOD_ID + "-start");
-        starter.setDaemon(true);
-        starter.start();
+        Thread thread = new Thread(this::connectAll, "mcqq-start");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     private void register(BridgeConfig.Bot botConfig) {
-        // The file first, matching what the template shows. The environment variable is the other supported way,
-        // for an operator who would rather not keep the secret in a file. (The config already reports it when
-        // both are written.)
         String secret = botConfig.secret();
         if (secret.isBlank()) {
             secret = System.getenv(botConfig.secretEnvironmentVariable());
         }
         if (secret == null || secret.isBlank()) {
-            // Say both ways: whoever reads this is here because nothing connected, and the two lines that
-            // would fix it are next to each other in the file.
-            problems.add("bot " + botConfig.id() + ": 没有可用的 AppSecret —— 在 config.yml 里写"
-                    + " secret: <AppSecret>，或设环境变量 "
-                    + botConfig.secretEnvironmentVariable() + "；已跳过");
+            this.problems.add("bot " + botConfig.id() + ": 没有可用的 AppSecret —— 在 config.yml 里写 secret: <AppSecret>，或设环境变量 "
+                + botConfig.secretEnvironmentVariable() + "；已跳过");
             return;
         }
         BotConfig qq = BotConfig.builder(botConfig.appId())
-                .clientSecret(secret)
-                // GROUP_MEMBER_* is what reports somebody joining or leaving the group.
-                .intents(Intent.GROUP_AND_C2C_EVENT, Intent.GROUP_MEMBER_EVENT)
-                .build();
-        QQBotClient bot = new QQBotClient(qq, new HttpTransport(qq), new EventBus(dispatcher::execute));
-        bot.handlers().register(new QqToMc(platform, config, botConfig, unbound, console));
-        bots.register(bot);
-        registered.add(bot);
+            .clientSecret(secret)
+            .intents(Intent.GROUP_AND_C2C_EVENT, Intent.GROUP_MEMBER_EVENT)
+            .build();
+        QQBotClient bot = new QQBotClient(qq, new HttpTransport(qq), new EventBus(this.dispatcher::execute));
+        bot.handlers().register(new QqToMc(this.platform, this.config, botConfig, this.unbound, this.console, this.mentions));
+        this.bots.register(bot);
+        this.registered.add(bot);
         Log.info("已接入 bot " + botConfig.id() + "，绑了 " + botConfig.targets().size() + " 个目标（群 + 子频道）");
     }
 
     private void connectAll() {
-        for (QQBotClient bot : registered) {
+        for (QQBotClient bot : this.registered) {
             String appId = bot.config().appId();
             try {
                 bot.start();
             } catch (Exception e) {
-                problems.add("bot " + appId + " 启动失败：" + e.getMessage());
+                this.problems.add("bot " + appId + " 启动失败：" + e.getMessage());
                 Log.error("bot " + appId + " 启动失败；原因见 /qq status", e);
             }
         }
-        connecting = false;
+        this.connecting = false;
     }
 
-    /**
-     * Queues one message per configured group, down the same path a real event takes, and says what was queued
-     * and what could not be. The results arrive on the log: this runs on the server's command thread, and a QQ
-     * round trip has no business blocking it.
-     */
     public List<String> test() {
         List<String> lines = new ArrayList<>();
-        String text = Constants.PREFIX + " 测试消息（来自 " + platform.label() + "）";
-        if (config.bots().isEmpty()) {
+        String text = "[mc-qq] 测试消息（来自 " + this.platform.label() + "）";
+        if (this.config.bots().isEmpty()) {
             lines.add("配置里没有 bot，没有可测的群");
             return lines;
         }
-        for (BridgeConfig.Bot botConfig : config.bots()) {
-            QQBotClient bot = bots.get(botConfig.appId()).orElse(null);
+        for (BridgeConfig.Bot botConfig : this.config.bots()) {
+            QQBotClient bot = this.bots.get(botConfig.appId()).orElse(null);
             if (bot == null) {
                 lines.add("bot " + botConfig.id() + "：未注册（凭证缺失或启动失败），跳过");
                 continue;
             }
             for (BridgeConfig.Target target : botConfig.targets()) {
                 lines.add("bot " + botConfig.id() + " → " + target.label() + "：已排队，结果见服务端日志");
-                dispatcher.execute(() -> {
+                this.dispatcher.execute(() -> {
                     QqSender.Outcome outcome = QqSender.send(bot, target, text);
                     Log.info("测试消息 → " + target.label() + "：" + outcome.note());
                 });
@@ -221,28 +350,31 @@ public final class BridgeRuntime implements AutoCloseable {
         return lines;
     }
 
-    /** The config this runtime was started from, so the commands can report on the templates in force. */
     public BridgeConfig config() {
-        return config;
+        return this.config;
     }
 
-    /** One line per bot, plus anything that went wrong reading the config or starting it. */
-    public List<String> statusLines() {        List<String> lines = new ArrayList<>();
-        lines.add("平台 " + platform.label());
-        if (config.bots().isEmpty()) {
-            lines.add("配置里没有 bot：编辑 " + platform.configDir().resolve(Constants.MOD_ID).resolve("config.yml")
-                    + " 后 /qq reload");
+    MentionDirectory mentionDirectory() {
+        return this.mentions;
+    }
+
+    public List<String> statusLines() {
+        List<String> lines = new ArrayList<>();
+        lines.add("平台 " + this.platform.label());
+        if (this.config.bots().isEmpty()) {
+            lines.add("配置里没有 bot：编辑 " + this.platform.configDir().resolve("mcqq").resolve("config.yml") + " 后 /qq reload");
         }
-        for (BridgeConfig.Bot botConfig : config.bots()) {
-            QQBotClient bot = bots.get(botConfig.appId()).orElse(null);
-            String state = bot == null ? "未注册" : bot.isOnline() ? "在线" : connecting ? "连接中" : "未连接";
+        for (BridgeConfig.Bot botConfig : this.config.bots()) {
+            QQBotClient bot = this.bots.get(botConfig.appId()).orElse(null);
+            String state = bot == null
+                ? "未注册"
+                : (bot.isOnline() ? "在线" : (this.connecting ? "连接中" : "未连接"));
             String self = bot == null || bot.selfId() == null ? "" : " id=" + bot.selfId();
             lines.add("bot " + botConfig.id() + " [" + state + self + "] 目标：" + targetSummary(botConfig));
         }
-        // 命令执行是"从 QQ 能影响服务器"的那条线，所以状态里必须能一眼看到它开着没有、谁能用。
-        if (config.commandsEnabled()) {
-            lines.add("命令执行：开着，命令头 " + config.commandPrefix());
-            for (BridgeConfig.Bot botConfig : config.bots()) {
+        if (this.config.commandsEnabled()) {
+            lines.add("命令执行：开着，命令头 " + this.config.commandPrefix());
+            for (BridgeConfig.Bot botConfig : this.config.bots()) {
                 for (BridgeConfig.Target target : botConfig.targets()) {
                     String access = target.commandAccess().describe();
                     if (access != null) {
@@ -251,18 +383,16 @@ public final class BridgeRuntime implements AutoCloseable {
                 }
                 String direct = botConfig.directAccess().describe();
                 if (direct != null) {
-                    // 私聊是"服主的管理通道"，谁能用必须能一眼看到。
                     lines.add("  私聊：" + direct);
                 }
             }
         } else {
             lines.add("命令执行：关着（config.yml 的 command.enabled）");
         }
-        if (config.templates().isEmpty()) {
-            // Not a problem, but it is the one thing an upgraded config cannot tell you about itself.
+        if (this.config.templates().isEmpty()) {
             lines.add("文案用的是内置默认（配置里没有 templates 段）；/qq templates 看当前生效的文案");
         }
-        lines.addAll(problems);
+        lines.addAll(this.problems);
         return lines;
     }
 
@@ -276,7 +406,26 @@ public final class BridgeRuntime implements AutoCloseable {
 
     @Override
     public void close() {
-        bots.close();
-        dispatcher.shutdownNow();
+        this.showcaseCoordinator.close();
+        this.bots.close();
+        this.dispatcher.shutdownNow();
+        for (ExecutorService queue : this.outboundQueues.values()) {
+            queue.shutdownNow();
+        }
+        this.outboundQueues.clear();
+    }
+
+    record Outgoing(
+        BridgeConfig.Bot bot,
+        BridgeConfig.Target target,
+        String line,
+        String plainText,
+        boolean markdown,
+        boolean usedRawNumericId,
+        List<String> images
+    ) {
+    }
+
+    record Delivery(BridgeConfig.Bot bot, BridgeConfig.Target target, String line) {
     }
 }

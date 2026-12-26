@@ -50,12 +50,35 @@ legacyForge {
     }
 }
 
+repositories {
+    exclusiveContent {
+        forRepository { maven { url = 'https://api.modrinth.com/maven' } }
+        filter { includeGroup 'maven.modrinth' }
+    }
+}
+
 dependencies {
+    // Only the optional Showcaser adapter needs these Forge APIs.
+    compileOnly 'maven.modrinth:30nNcI5E:UHa1C89Q' // Showcaser 1.7.4
+    compileOnly 'maven.modrinth:lhGA9TYQ:1MKTLiiG' // Architectury 9.2.14
+    testImplementation platform('org.junit:junit-bom:5.13.3')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
     // `add` 而不是 `bundled ...`：Groovy 里同名局部变量会遮蔽依赖处理器的动态方法。
     add('bundled', project(':core'))
 }
 
 tasks.named('jar') { archiveClassifier = 'dev' }
+
+// LegacyForge adds the mapped Minecraft classes only to the main source set.
+sourceSets.test.compileClasspath += sourceSets.main.compileClasspath
+sourceSets.test.runtimeClasspath += sourceSets.main.compileClasspath
+tasks.named('test') { useJUnitPlatform() }
+
+tasks.named('shadowJar') {
+    manifest.attributes('MixinConfigs': 'mcqq.mixins.json')
+    exclude 'module-info.class', 'META-INF/versions/*/module-info.class'
+}
 
 // Forge ≤1.20.1 用 SRG 作为中间名，所以发出去的 jar 必须重混淆。我们发的是 shadow 那个
 // （只有它带着 SDK），所以要 reobf 的是它 —— 官方 LEGACY.md 给的就是这个接法。

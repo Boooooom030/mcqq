@@ -30,6 +30,7 @@ public final class McQqMod {
 
         ForgePlatform platform = new ForgePlatform();
         Bridge bridge = new Bridge(platform);
+        McQqApi.attach(bridge);
 
         McToQq.registerOnce(bridge);
         platform.registerCommands(bridge.commands());

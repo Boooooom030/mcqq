@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.gson.JsonParser;
 import io.github.skiesworld.qqbot.BotConfig;
 import io.github.skiesworld.qqbot.QQBotClient;
 import java.nio.charset.StandardCharsets;
@@ -56,6 +57,30 @@ class QqSenderTest {
     void stopBot() throws Exception {
         bot.close();
         server.close();
+    }
+
+    @Test
+    void aScreenshotUploadsOnceAndPostsOneCaptionedGroupMessage() throws Exception {
+        server.enqueue(new MockResponse().setBody("{\"file_info\":\"uploaded-image\",\"ttl\":3600}"));
+        server.enqueue(new MockResponse().setBody("{\"ret\":0,\"msg_id\":\"M2\",\"seq\":8}"));
+        byte[] bytes = new byte[256 * 1024];
+        new java.util.Random(42).nextBytes(bytes);
+        var outcome = QqSender.sendImageBytes(bot, group, "test.png", bytes, null, "测试截图");
+        assertTrue(outcome.accepted(), outcome.note());
+        assertEquals(2, server.getRequestCount());
+        var upload = server.takeRequest(5, TimeUnit.SECONDS);
+        assertNotNull(upload);
+        assertEquals("/v2/groups/GROUP1/files", upload.getPath());
+        var data = JsonParser.parseString(upload.getBody().readUtf8()).getAsJsonObject();
+        assertEquals(java.util.Base64.getEncoder().encodeToString(bytes), data.get("file_data").getAsString());
+        assertEquals(false, data.get("srv_send_msg").getAsBoolean());
+        var post = server.takeRequest(5, TimeUnit.SECONDS);
+        assertNotNull(post);
+        assertEquals("/v2/groups/GROUP1/messages", post.getPath());
+        var body = JsonParser.parseString(post.getBody().readUtf8()).getAsJsonObject();
+        assertEquals(7, body.get("msg_type").getAsInt());
+        assertEquals("测试截图", body.get("content").getAsString());
+        assertEquals("uploaded-image", body.getAsJsonObject("media").get("file_info").getAsString());
     }
 
     @Test

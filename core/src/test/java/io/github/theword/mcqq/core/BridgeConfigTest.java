@@ -60,7 +60,7 @@ class BridgeConfigTest {
         assertEquals("主群", main.label());
         assertTrue(main.receivesFromQq());
         assertEquals(List.of(BridgeConfig.McEvent.CHAT, BridgeConfig.McEvent.JOIN,
-                BridgeConfig.McEvent.QUIT, BridgeConfig.McEvent.DEATH),
+                BridgeConfig.McEvent.QUIT, BridgeConfig.McEvent.DEATH, BridgeConfig.McEvent.IMAGE, BridgeConfig.McEvent.SHOWCASE),
                 main.sendEvents().stream().sorted().toList());
 
         BridgeConfig.Group out = bot.group("G2").orElseThrow();
@@ -539,7 +539,7 @@ class BridgeConfigTest {
 
         BridgeConfig.Group group = config.bots().get(0).group("G1").orElseThrow();
         assertTrue(group.sendsToQq(BridgeConfig.McEvent.CHAT));
-        assertFalse(group.sendsToQq(BridgeConfig.McEvent.DEATH), "an explicit list replaces the default four");
+        assertFalse(group.sendsToQq(BridgeConfig.McEvent.DEATH), "an explicit list replaces the defaults");
         assertTrue(config.problems().stream().anyMatch(p -> p.contains("resurrection")),
                 config.problems().toString());
     }

@@ -337,7 +337,7 @@ class QqToMcTest {
 
             String line = onlyLine();
             assertTrue(line.contains("#test2"), "平台已经渲染好的部分原样保留：" + line);
-            assertTrue(line.contains("[表情]"), line);
+            assertTrue(line.contains("[[CICode,url=") && line.contains("name=汪汪,emoji=1]]"), line);
             assertFalse(line.contains("<emoji:"), "原始表情标记不该漏出去：" + line);
         }
     }

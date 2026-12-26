@@ -8,6 +8,7 @@ modId = "${mod_id}"
 version = "${version}"
 displayName = "${mod_name}"
 authors = "${mod_authors}"
+displayTest = "IGNORE_ALL_VERSION"
 description = '''${mod_description}'''
 
 # 1.20.1 的 Forge 是 47.x，而 26.x 那份写的是 64.x —— 同一个平台的两个窗口，各自声明自己那一代。

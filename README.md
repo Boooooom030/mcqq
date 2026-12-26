@@ -1,3 +1,21 @@
+## Forge 1.20.1 图片与展示联动
+
+本 fork 基于 [17TheWord/mcqq](https://github.com/17TheWord/mcqq)。通用的 QQ 图片上传、表情解析、成员目录与 `/qq members` 位于 [core](core/)。[Forge 1.20.1](forge/forge-1.20.1/) 提供 OpenID 点击复制、`McQqApi` 和可选的 Showcaser 联动。
+
+服务端安装 mcqq，客户端无需安装。要分享游戏截图或生成物品、配方和任务卡片，请在双端安装 [Server Image Share](https://github.com/Boooooom030/server-image-share)。展示功能另需 Showcaser 和相应的配方或任务模组。没有配套客户端时展示消息可回退为文字。
+
+首次启动后编辑 `config/mcqq/config.yml`，参照[示例配置](core/src/main/resources/assets/mcqq/config.example.yml)设置机器人和目标群。已有配置若显式限制 `send-to-qq`，按需加入 `image` 与 `showcase`。不要提交运行配置、机器人凭据或含有私聊内容的日志。
+
+在根目录使用上游 Gradle Wrapper 构建，Forge 1.20.1 运行时使用 Java 17。
+
+```sh
+./gradlew --configure-on-demand :core:test :forge:forge-1.20.1:test :forge:forge-1.20.1:build
+```
+
+Windows 可用 `gradlew.bat`。安装 `forge/forge-1.20.1/build/libs/` 中不带 `-dev` 的 JAR。下方保留上游多平台说明，其他平台未验证此 fork 的新增功能。
+
+---
+
 <div align="right">
 🌍 <a href="README_EN.md">English</a> / 中文
 </div>

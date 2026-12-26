@@ -1,0 +1,13 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "io.github.theword.mcqq.forge.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "plugin": "io.github.theword.mcqq.forge.compat.ShowcaserMixinPlugin",
+  "mixins": [
+    "MixinShareDisplayMessage"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

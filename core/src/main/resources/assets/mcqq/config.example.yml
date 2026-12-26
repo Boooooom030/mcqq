@@ -18,16 +18,25 @@ command:
 # 也会打印一段可以直接粘贴的写法）。空字符串表示"这个事件不播报"。
 #
 # 可用占位符：{group} {user} {text} {count} {member} {player} {killer} {platform} {time}
+# qq-image / mc-image 另有：{url} {file} {width} {height}
 # 写错的占位符不会被替换掉，会原样显示出来 —— 一眼就能看出是拼错了。
 templates:
   qq-chat: "§b[QQ {group}]§r {user}§7:§r {text}"
   qq-attachment: "§b[QQ {group}]§r {user} 发了 {count} 个附件（文字里不含它们）"
+  # QQ 发来的图片：每张图片一行，客户端装了 server-image-share 或 ChatImage 都能直接在聊天栏看图。
+  # 这里用 [[CICode,url=...]] 是通用图片标记；填空字符串 = 不显示图片。
+  qq-image: "§b[QQ {group}]§r {user} 发了图片§7:§r [[CICode,url={url},name=图片]]"
   qq-member-add: "§8[QQ {group}] {member} 进了群§r"
   qq-member-remove: "§8[QQ {group}] {member} 退了群§r"
   mc-chat: "[MC] {player}: {text}"
   mc-join: "[MC] {player} 加入了世界"
   mc-quit: "[MC] {player} 离开了世界"
   mc-death: "[MC] {player} 死亡（{killer}）"
+  # 游戏内分享截图（需配合 server-image-share 或其它调用 McQqApi 的模组）时的文字说明；
+  # 群聊场景会随后通过官方 API v2 分片接口直接上传图片二进制，无需公网图床。填空字符串 = 不转发图片。
+  mc-image: "[MC] {player} 分享了图片：{text}"
+  # 玩家使用 Showcaser 展示物品/配方/库存/任务/手册时的文案。填空字符串 = 不转发展示。
+  mc-showcase: "[MC] {player} 展示了 {text}"
 
   # ── 下面四个不是"整行文案"，是**片段**：它们替换掉 {text} 里的一段 @ 标记 ──
   # 可用占位符只有 {name}（QQ 昵称，查得到才有）和 {id}（原始 id，总在）。
@@ -56,11 +65,13 @@ bots:
       - group-openid: "REPLACE_ME" # 群的 openid，不是 QQ 群号
         label: MC 主群
         receive-from-qq: true      # QQ → Minecraft
-        send-to-qq:                # Minecraft → QQ；把这段删掉就用下面那四项默认值
+        send-to-qq:                # Minecraft → QQ；把这段删掉就用下面六项默认值
           - chat
           - join
           - quit
           - death
+          - image
+          - showcase
 
         # 谁能在这个群里执行命令。三个来源**互相独立**，任一命中即可 —— 一个既不是群主、
         # 也不是管理员、但在白名单里的人照样能执行。整段不写 = 这个群里谁都执行不了。
@@ -70,27 +81,54 @@ bots:
         #   roles: []               # 额外允许的身份组 ID。群没有身份组，这个键是子频道用的
         #                           # （子频道管理员是 5；群主 4 / 管理员 2 归 allow 管，别写在这里）
 
+        # MC 里可以 @ 的 QQ 成员（可选）。在 MC 聊天里输入“@名字”、“@QQ号”或“@openid”，均可触发 QQ @。
+        # 机器人会自动记住在这个群里发过言、或被别人 @ 过的人（用 QQ 昵称/群名片）；
+        # 用 /qq members 可查看所有成员及其完整 openid / qq 号（游戏内点击 OpenID 可直接复制！）。
+        #
+        # 支持以下全部写法（可混用）：
+        #   1) 简写（名字 -> member_openid）：
+        #      小明: "<群成员的 member_openid>"
+        #   2) QQ 号映射（QQ 号 -> member_openid，游戏内输入 @123456789 自动转为该 openid）：
+        #      "123456789": "<群成员的 member_openid>"
+        #   3) 简写（名字 -> 纯 QQ 号，如果已自动记住同名成员会自动关联其 openid）：
+        #      小王: "987654321"
+        #   4) 完整对象写法（同时绑定 openid、QQ 号和多个别名）：
+        #      小明:
+        #        openid: "<群成员的 member_openid>"
+        #        qq: "123456789"
+        #        aliases: ["明明", "xiaoming"]
+        # mentions:
+        #   小明:
+        #     openid: "<群成员的 member_openid>"
+        #     qq: "123456789"
+        #     aliases: ["明明", "xiaoming"]
+
         # 单个群可以覆盖上面 templates 里的任意几个键（只写要改的，其余继承全局）：
         # templates:
         #   mc-chat: "[主群] {player}: {text}"
         #   mc-join: ""              # 这个群不播报进服
+        #   mc-image: ""             # 这个群不转发图片
+        #   mc-showcase: ""          # 这个群不转发 Showcaser 展示
 
     # 频道的文字子频道。寻址要 guild-id + channel-id **两个**字段，所以它不在 groups: 里。
     # label / receive-from-qq / send-to-qq / templates / command 的语义和群里完全一样。
+    # 注意：QQ 官方子频道发送图片目前需要公网 HTTP(S) 链接；无公网链接的本地截图会发文字说明并在日志提示。
     # channels:
     #   - guild-id: "<频道的 ID>"
     #     channel-id: "<子频道的 ID>"
     #     label: 主频道
     #     receive-from-qq: true
-    #     send-to-qq: [chat, join, quit, death]
+    #     send-to-qq: [chat, join, quit, death, image, showcase]
     #     command:
     #       allow: admin                  # 频道主 4 / 管理员 2 由它管
     #       whitelist: ["<用户 openid>"]
     #       roles: ["5", "<自定义身份组 ID>"]   # 只放子频道管理员 5 与自定义身份组
+    #     # 子频道同样支持 mentions:（openid / qq / aliases）。
 
     # 私聊：只用来执行命令，只认白名单。私聊没有身份概念（官方文档里 C2C 事件没有角色字段），
     # 所以这里没有 allow —— 群里那套"群主 / 管理员"在私聊里无从判断。
     # direct:
     #   whitelist: ["<服主的 openid>"]
 
-# send-to-qq 可选：chat、join、quit、death。整个键删掉就取这四项。
+# send-to-qq 可选：chat、join、quit、death、image、showcase。整个键删掉就取全部六项。
+# 为兼容旧版配置：若只写了 [chat, join, quit, death] 且启用了 chat，也会默认转发 image 与 showcase（可将模板设为空字符串 "" 关闭）。
